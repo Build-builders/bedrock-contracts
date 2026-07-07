@@ -1,0 +1,6 @@
+/target
+Cargo.lock
+*.wasm
+*.log
+.DS_Store
+test_snapshots/
