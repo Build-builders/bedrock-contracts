@@ -7,14 +7,63 @@ explicitly deferred, plus every non-obvious design decision made along the
 way and why, so a follow-up pass has the full context instead of having to
 reverse-engineer intent from the diff.
 
+## Follow-up pass: build reproducibility, a `receive_push` data-integrity fix, and closing the caller-authentication gap
+
+- **`Cargo.lock` is now committed.** It was previously gitignored, which is
+  reasonable for a pure library but not for Wasm contracts whose compiled
+  hash is recorded in `docs/deployments/*.md` and matched against on-chain
+  installs. Concretely, building against freshly-resolved dependencies (as
+  of September 2026) fails: `soroban-env-host` 22.1.3's `testutils` pulls in
+  `ed25519-dalek`, and a newer `ed25519-dalek` 3.0.0 resolves alongside the
+  workspace's other `rand`/`rand_core` 0.6-based dependents, which is
+  SemVer-incompatible (`ChaCha20Rng` no longer satisfies the `CryptoRng`
+  bound `ed25519-dalek` 3.0.0 expects) and fails to compile. Pinning to
+  `ed25519-dalek` 2.2.0 (`cargo update -p ed25519-dalek@3.0.0 --precise
+  2.2.0`) resolves it; committing the resulting lockfile makes the fix
+  durable instead of a local workaround that silently regresses the next
+  time someone runs `cargo build` without a cached lockfile.
+- **`vc-vault.receive_push` no longer duplicates index entries on a repeat
+  call with the same credential id.** Previously it unconditionally
+  `push_back`'d the incoming id into the `VcIds` list; calling it twice with
+  the same credential (a retried push, or a duplicate direct call) overwrote
+  the stored credential via `put_vc` but appended a second copy of the id to
+  the list, so `vc_count()`/`list_vc_ids()` would over-report by one per
+  repeat. It now checks `ids.contains(&id)` before appending. See
+  `receive_push_called_twice_with_same_id_does_not_duplicate_index_entry` in
+  `vc-vault/src/test.rs`.
+- **`vc-vault.receive_push`'s caller-authentication gap is closed.** This
+  was previously the single highest-priority item flagged for a security
+  review (any address could call `receive_push` directly and inject an
+  arbitrary credential into any vault). `receive_push` now takes an
+  explicit `source_vault: Address` parameter, calls
+  `source_vault.require_auth()`, and additionally checks
+  `vc-vault-factory.is_vault(source_vault)` (new `SourceNotAVault` error,
+  code 10). This works because a *contract* address's `require_auth()` only
+  ever succeeds when that exact contract is the one currently making the
+  call -- there is no signature a third party could forge for a contract
+  identity, unlike an account address which its key-holder could always
+  sign for themselves. `push` was updated to pass
+  `env.current_contract_address()` as `source_vault`. Verified with two new
+  tests that deliberately avoid the suite's usual blanket
+  `env.mock_all_auths()` to prove the mechanism holds under real Soroban
+  authorization semantics, not just the test harness's default bypass:
+  `push_authenticates_source_vault_via_real_contract_self_auth` (the
+  legitimate flow succeeds with no auth mocked for the nested call) and
+  `receive_push_rejects_spoofed_source_vault_without_auth` (claiming an
+  arbitrary vault's address as `source_vault` without being that contract
+  fails). `receive_push_fails_if_source_not_a_vault` covers the new error
+  branch. **This is a breaking ABI change**: `receive_push` used to take
+  only `credential`. No vaults are deployed on mainnet yet (testnet only,
+  see below), and the factory's `vault_wasm_hash` only affects future
+  `deploy` calls, so existing testnet vault instances keep running the old
+  Wasm/ABI until redeployed -- there is still no migration mechanism (see
+  "Upgrade/migration tooling" below).
+
 ## Explicitly out of scope for this pass
 
 - **Mainnet deployment.** Testnet only; `docs/deployments/mainnet.md`
   remains a placeholder.
 - **Formal security review / audit prep.** In particular:
-  - `vc-vault.receive_push` trusts its caller unconditionally (see
-    "Trust boundary" below) -- this is the single highest-priority item for
-    an audit pass.
   - Fee-griefing: `quote_fee` is a live cross-contract read at issuance
     time; a malicious factory admin could raise the standard/min fee
     between when an issuer simulates a transaction and when it lands,
@@ -40,18 +89,18 @@ reverse-engineer intent from the diff.
   `Revoked` / `IssuerDenylisted` / `VaultRevoked` so relying parties don't
   have to make three separate calls to figure out *why* a credential is
   invalid.
-- **Exhaustive fuzz/property testing.** The 118-test suite covers every
+- **Exhaustive fuzz/property testing.** The 122-test suite covers every
   function's happy path and documented error branch; adversarial input
   fuzzing (e.g. malformed `Bytes` payloads, extreme `i128` fee values) is a
   separate pass.
 
-## Test count drift (118 vs. the original 146 estimate)
+## Test count drift (122 vs. the original 146 estimate)
 
 | Crate | Estimated | Actual |
 |---|---|---|
 | `did-stellar-registry` | 58 | 38 |
 | `vc-vault-factory-contract` | 27 | 30 |
-| `vc-vault-contract` | 61 | 50 |
+| `vc-vault-contract` | 61 | 54 |
 
 The factory is at parity; registry and vault are lower. The gap is mostly
 **consolidation, not missing coverage**: rather than one test per
@@ -108,18 +157,19 @@ attributed to victim addresses). No rate-limiting or opt-out was
 implemented. Worth reconsidering if spam becomes a real problem -- e.g.
 requiring the owner to later "claim"/acknowledge a sponsor-deployed vault.
 
-### `receive_push` trust boundary
+### `receive_push` caller authentication
 
-`vc-vault.receive_push` does not verify its caller is itself a registered
-vault. There is no way to do so cheaply without a caller parameter (see
-above), and adding one wasn't done in this pass. **Any address can
-currently call `receive_push` directly and inject an arbitrary credential
-into a vault.** This is the most important open item for a security review.
-Possible mitigations for a future version: require the destination vault's
-`admin` to pre-authorize specific source-vault addresses (an allowlist), or
-invert to a "pull" model where the destination vault initiates
-`request_pull(source_vault, vc_id)` and the source vault's `owner` must
-separately approve.
+`vc-vault.receive_push` takes an explicit `source_vault: Address` parameter
+and calls `source_vault.require_auth()`, then confirms
+`vc-vault-factory.is_vault(source_vault)`. This is the same "explicit
+caller parameter + require_auth" pattern noted above as unavailable for the
+"owner or admin" OR-gating problem, but it applies cleanly here because
+there's only one party being authenticated (not two candidate roles) and
+because a *contract* address's `require_auth()` has no forgeable signature
+-- it only succeeds when that exact contract is the one currently making
+the call. See the "Follow-up pass" section at the top of this document for
+the fix, the tests that verify it under real (non-mocked) authorization,
+and the resulting breaking ABI change.
 
 ### Unbounded `Vec` storage for `DeniedIssuers` and `VcIds`
 

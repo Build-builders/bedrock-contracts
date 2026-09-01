@@ -1,5 +1,4 @@
 /target
-Cargo.lock
 *.wasm
 *.log
 .DS_Store

@@ -366,7 +366,8 @@ impl VcVault {
             soroban_sdk::panic_with_error!(&env, VaultError::DestinationNotAVault);
         }
 
-        VcVaultClient::new(&env, &destination_vault).receive_push(&credential);
+        VcVaultClient::new(&env, &destination_vault)
+            .receive_push(&env.current_contract_address(), &credential);
 
         env.storage().persistent().remove(&DataKey::Vc(vc_id.clone()));
         let mut ids = vc_ids(&env);
@@ -383,18 +384,31 @@ impl VcVault {
 
     /// Receive a pushed credential from another vault, preserving its
     /// original id/issuer/issued_at (this is a migration of an existing
-    /// credential, not a new issuance). Trust boundary: this pass does not
-    /// verify that the caller is itself a registered vault (Soroban has no
-    /// `msg.sender`-equivalent without an explicit, separately-authorized
-    /// caller argument); any address can currently invoke this directly.
-    /// Flagged in docs/internal/remaining-work.md as a follow-up hardening
-    /// item.
-    pub fn receive_push(env: Env, credential: VerifiableCredential) -> BytesN<32> {
+    /// credential, not a new issuance).
+    ///
+    /// `source_vault` must be both authenticated and a registered vault:
+    /// `require_auth()` on a contract address only ever succeeds when that
+    /// exact contract is the one currently making the call (Soroban has no
+    /// signature a third party could forge for a contract identity), so this
+    /// closes the previous trust-boundary gap where any address could invoke
+    /// `receive_push` directly and inject an arbitrary credential -- see
+    /// docs/internal/remaining-work.md. A repeated call with the same
+    /// credential id (a retried push) overwrites the stored credential in
+    /// place rather than appending a second entry to the id index.
+    pub fn receive_push(env: Env, source_vault: Address, credential: VerifiableCredential) -> BytesN<32> {
+        source_vault.require_auth();
+        let is_vault = VcVaultFactoryClient::new(&env, &factory(&env)).is_vault(&source_vault);
+        if !is_vault {
+            soroban_sdk::panic_with_error!(&env, VaultError::SourceNotAVault);
+        }
+
         let id = credential.id.clone();
         put_vc(&env, &credential);
         let mut ids = vc_ids(&env);
-        ids.push_back(id.clone());
-        put_vc_ids(&env, &ids);
+        if !ids.contains(&id) {
+            ids.push_back(id.clone());
+            put_vc_ids(&env, &ids);
+        }
 
         env.events()
             .publish(event_topic(&env, "receive_push"), id.clone());

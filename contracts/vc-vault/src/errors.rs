@@ -13,4 +13,5 @@ pub enum VaultError {
     NotVaultOwner = 7,
     DestinationNotAVault = 8,
     PaymentTokenNotSet = 9,
+    SourceNotAVault = 10,
 }

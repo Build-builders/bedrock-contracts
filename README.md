@@ -104,13 +104,13 @@ once before testing:
 ```bash
 ./scripts/build.sh all                   # or at least: vc-vault-factory, then vc-vault
 
-cargo test                               # whole workspace (118 tests)
-cargo test -p vc-vault-contract          # 50 tests
+cargo test                               # whole workspace (122 tests)
+cargo test -p vc-vault-contract          # 54 tests
 cargo test -p vc-vault-factory-contract  # 30 tests
 cargo test -p did-stellar-registry       # 38 tests
 ```
 
-The original estimate was 146 tests (61/27/58); the current suite is 118.
+The original estimate was 146 tests (61/27/58); the current suite is 122.
 See `docs/internal/remaining-work.md` for what accounts for the difference
 (mostly consolidation -- e.g. one auth-gating test per function backed by
 `env.auths()` assertions, rather than a separate test per role -- not

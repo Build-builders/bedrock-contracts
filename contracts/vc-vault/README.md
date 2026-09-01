@@ -46,7 +46,7 @@ an empty credential set.
 | Credentials | `batch_issue(issuer, credentials)` | `issuer` |
 | Credentials | `revoke(vc_id)` | credential's `issuer` (not `owner`) |
 | Credentials | `push(vc_id, destination_vault)` | `owner` |
-| Credentials | `receive_push(credential)` | none -- trust boundary, see below |
+| Credentials | `receive_push(source_vault, credential)` | `source_vault` (see below) |
 | Credentials | `verify_vc(vc_id)` / `get_vc(vc_id)` / `list_vc_ids()` / `vc_count()` | none (read-only) |
 | Payment config | `set_payment_token(token)` | `admin` |
 | Payment config | `payment_token()` | none (read-only) |
@@ -146,24 +146,31 @@ distinct ids, since `seq` differs). `receive_push` does not consume a new
 
 `push` is owner-gated, cross-calls `vc-vault-factory.is_vault(destination)`
 to confirm the destination is a real vault (`DestinationNotAVault` if not),
-then calls `destination.receive_push(credential)` and **hard-deletes** the
-credential from this vault (not tombstoned with a `migrated_to` pointer --
-chosen to keep storage costs bounded and avoid adding fields to
-`VerifiableCredential`; the `push`/`receive_push` events form an
-off-chain-indexable migration trail instead).
+then calls `destination.receive_push(self_address, credential)` and
+**hard-deletes** the credential from this vault (not tombstoned with a
+`migrated_to` pointer -- chosen to keep storage costs bounded and avoid
+adding fields to `VerifiableCredential`; the `push`/`receive_push` events
+form an off-chain-indexable migration trail instead).
 
 `receive_push` preserves the credential's original `id`/`issuer`/
 `issued_at` (this is a migration of an existing credential, not a new
 issuance -- unlike `issue`, it does not run through `guard_issuance` or fee
-charging).
+charging). A repeated call with an id already present in this vault's index
+overwrites the stored credential in place rather than appending a duplicate
+index entry.
 
-**Trust boundary**: `receive_push` does not verify that its caller is
-itself a registered vault. Soroban has no `msg.sender`-equivalent without an
-explicit, separately-authorized caller argument, and adding one wasn't done
-in this pass. In production, *any* address can currently call
-`receive_push` directly and inject a credential. This is flagged as a
-known, deferred hardening item in `docs/internal/remaining-work.md` (part of
-the explicitly out-of-scope security-review pass), not a silent gap.
+**Caller authentication**: `receive_push` takes an explicit `source_vault`
+parameter and calls `source_vault.require_auth()`, then confirms
+`vc-vault-factory.is_vault(source_vault)` (`SourceNotAVault` if not).
+Soroban has no ambient `msg.sender`, but a contract address's
+`require_auth()` only ever succeeds when that exact contract is the one
+currently making the call -- there is no signature a third party could
+forge for a contract identity -- so this genuinely proves the caller is the
+vault it claims to be, closing the previous gap where any address could
+call `receive_push` directly and inject an arbitrary credential. This is a
+breaking ABI change from earlier `vc-vault` versions (`receive_push` used
+to take only `credential`); already-deployed vaults running an older Wasm
+are unaffected until upgraded.
 
 ### `verify_vc`
 
@@ -190,6 +197,7 @@ Topics are `("vc_vault", "<action>")` for `issue`, `batch_issue`, `revoke`,
 | 7 | `NotVaultOwner` | reserved (see authorization model note -- `push`/`set_vault_admin`/`revoke_vault` are gated by `require_auth` directly rather than this code) |
 | 8 | `DestinationNotAVault` | `push`, when the destination fails `vc-vault-factory.is_vault` |
 | 9 | `PaymentTokenNotSet` | `issue`/`batch_issue`, when a non-zero fee is due but no payment token is configured |
+| 10 | `SourceNotAVault` | `receive_push`, when `source_vault` fails `vc-vault-factory.is_vault` |
 
 ## Cross-contract dependency on vc-vault-factory
 
@@ -207,10 +215,12 @@ tested. `./scripts/build.sh all` builds in the correct order.
 
 ## Tests
 
-50 tests in `src/test.rs`: every function's happy path, every error branch
+54 tests in `src/test.rs`: every function's happy path, every error branch
 above, the full `issue -> revoke` lifecycle, denylist enforcement, the
 `push`/`receive_push` cross-vault flow (using two vault instances registered
-in the same test), and fee-quote integration against both a lightweight
+in the same test, including dedicated tests that exercise real Soroban
+contract self-auth without the suite's usual blanket `mock_all_auths`), and
+fee-quote integration against both a lightweight
 in-crate mock factory (for push/denylist mechanics) and the **real**,
 separately-compiled `vc-vault-factory-contract` Wasm (for genuine end-to-end
 `quote_fee`/`is_vault` cross-contract calls). See

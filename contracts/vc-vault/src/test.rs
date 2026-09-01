@@ -1,6 +1,6 @@
 use super::*;
-use soroban_sdk::testutils::Address as _;
-use soroban_sdk::{token, vec};
+use soroban_sdk::testutils::{Address as _, MockAuth, MockAuthInvoke};
+use soroban_sdk::{token, vec, IntoVal};
 
 /// A minimal stand-in for vc-vault-factory, used for tests that only care
 /// about the *shape* of the cross-contract call (push/receive_push
@@ -576,6 +576,104 @@ fn receive_push_preserves_original_id_and_issuer() {
     let migrated = destination.get_vc(&id);
     assert_eq!(migrated.id, id);
     assert_eq!(migrated.issuer, issuer);
+}
+
+#[test]
+fn receive_push_called_twice_with_same_id_does_not_duplicate_index_entry() {
+    let (env, _owner, factory, client) = setup();
+    let destination_id = env.register(VcVault, (Address::generate(&env), factory));
+    let destination = VcVaultClient::new(&env, &destination_id);
+
+    let issuer = Address::generate(&env);
+    let id = client.issue(&issuer, &credential(&env, &issuer, b"a"));
+    let vc = client.get_vc(&id);
+
+    destination.receive_push(&client.address, &vc);
+    destination.receive_push(&client.address, &vc);
+
+    assert_eq!(destination.vc_count(), 1);
+    assert_eq!(destination.list_vc_ids(), soroban_sdk::vec![&env, id]);
+}
+
+#[test]
+#[should_panic]
+fn receive_push_rejects_spoofed_source_vault_without_auth() {
+    // No `env.mock_all_auths()` here: this test relies on real Soroban
+    // authorization semantics, not the blanket bypass most tests above use.
+    let env = Env::default();
+    let factory = mock_factory(&env, true, 0);
+
+    let real_vault_id = env.register(VcVault, (Address::generate(&env), factory.clone()));
+    let destination_id = env.register(VcVault, (Address::generate(&env), factory));
+    let destination = VcVaultClient::new(&env, &destination_id);
+
+    // Claiming source_vault = real_vault_id with no mocked or genuine
+    // authorization for it must fail: a contract address's `require_auth`
+    // only succeeds when that exact contract is the one currently making
+    // the call, and nothing here makes real_vault_id the caller.
+    destination.receive_push(&real_vault_id, &credential(&env, &Address::generate(&env), b"x"));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #10)")]
+fn receive_push_fails_if_source_not_a_vault() {
+    let (env, _owner, _factory, _client) = setup();
+    let not_a_vault_factory = mock_factory(&env, false, 0);
+    let destination_id = env.register(VcVault, (Address::generate(&env), not_a_vault_factory));
+    let destination = VcVaultClient::new(&env, &destination_id);
+
+    destination.receive_push(
+        &Address::generate(&env),
+        &credential(&env, &Address::generate(&env), b"x"),
+    );
+}
+
+#[test]
+fn push_authenticates_source_vault_via_real_contract_self_auth() {
+    // No `env.mock_all_auths()`: only the two top-level signer auths
+    // (`issuer` for `issue`, `owner_a` for `push`) are explicitly mocked.
+    // The nested `receive_push` call's `source_vault.require_auth()` must
+    // succeed on its own via genuine Soroban contract self-auth, proving
+    // the fix works end-to-end rather than only under a global auth bypass.
+    let env = Env::default();
+    let factory = mock_factory(&env, true, 0);
+
+    let owner_a = Address::generate(&env);
+    let vault_a_id = env.register(VcVault, (owner_a.clone(), factory.clone()));
+    let source = VcVaultClient::new(&env, &vault_a_id);
+
+    let vault_b_id = env.register(VcVault, (Address::generate(&env), factory));
+    let destination = VcVaultClient::new(&env, &vault_b_id);
+
+    let issuer = Address::generate(&env);
+    let cred = credential(&env, &issuer, b"a");
+
+    let id = source
+        .mock_auths(&[MockAuth {
+            address: &issuer,
+            invoke: &MockAuthInvoke {
+                contract: &vault_a_id,
+                fn_name: "issue",
+                args: (issuer.clone(), cred.clone()).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .issue(&issuer, &cred);
+
+    source
+        .mock_auths(&[MockAuth {
+            address: &owner_a,
+            invoke: &MockAuthInvoke {
+                contract: &vault_a_id,
+                fn_name: "push",
+                args: (id.clone(), vault_b_id.clone()).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .push(&id, &vault_b_id);
+
+    assert_eq!(destination.vc_count(), 1);
+    assert_eq!(destination.get_vc(&id).issuer, issuer);
 }
 
 // ---------- read-only accessors ----------
